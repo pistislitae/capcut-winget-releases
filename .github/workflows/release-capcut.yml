@@ -1,0 +1,136 @@
+name: Download and release CapCut
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Setiap Senin pukul 02:23 UTC; cek versi terbaru melalui winget.
+    - cron: "23 2 * * 1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: capcut-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Download via winget and publish release
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download CapCut with winget
+        id: download
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $downloadDir = Join-Path $env:RUNNER_TEMP "capcut-download"
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE "release"
+          New-Item -ItemType Directory -Force -Path $downloadDir, $releaseDir | Out-Null
+
+          & winget download --id ByteDance.CapCut --exact --source winget `
+            --download-directory $downloadDir `
+            --accept-package-agreements `
+            --accept-source-agreements `
+            --disable-interactivity
+          if ($LASTEXITCODE -ne 0) {
+            throw "winget download gagal dengan exit code $LASTEXITCODE"
+          }
+
+          $installer = Get-ChildItem -Path $downloadDir -File -Recurse |
+            Where-Object {
+              $_.Extension -in @(".exe", ".msi", ".msix", ".msixbundle", ".appx", ".appxbundle")
+            } |
+            Sort-Object Length -Descending |
+            Select-Object -First 1
+
+          if (-not $installer) {
+            throw "Installer tidak ditemukan di $downloadDir"
+          }
+
+          $version = $installer.VersionInfo.ProductVersion
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $packageInfo = & winget show --id ByteDance.CapCut --exact --source winget `
+              --accept-source-agreements --disable-interactivity | Out-String
+            if ($packageInfo -match "(?m)^Version:\s*(.+?)\s*$") {
+              $version = $Matches[1]
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = Get-Date -Format "yyyy.MM.dd.HHmm"
+          }
+
+          $version = ($version -replace "[^0-9A-Za-z.-]", "-").Trim("-")
+          $extension = $installer.Extension.ToLowerInvariant()
+          $assetName = "CapCut-Setup$extension"
+          $assetPath = Join-Path $releaseDir $assetName
+
+          Copy-Item -LiteralPath $installer.FullName -Destination $assetPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $assetPath).Hash.ToLowerInvariant()
+          "$hash  $assetName" | Set-Content -Path (Join-Path $releaseDir "SHA256SUMS.txt") -Encoding ascii
+
+          [ordered]@{
+            packageIdentifier = "ByteDance.CapCut"
+            version           = $version
+            asset             = $assetName
+            sha256            = $hash
+            source            = "winget"
+            downloadedAtUtc   = (Get-Date).ToUniversalTime().ToString("o")
+          } | ConvertTo-Json | Set-Content -Path (Join-Path $releaseDir "metadata.json") -Encoding utf8
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "asset_name=$assetName" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.download.outputs.version }}
+          ASSET_NAME: ${{ steps.download.outputs.asset_name }}
+          SHA256: ${{ steps.download.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "capcut-$env:VERSION"
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE "release"
+          $assetPath = Join-Path $releaseDir $env:ASSET_NAME
+          $checksumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
+          $metadataPath = Join-Path $releaseDir "metadata.json"
+          $directUrl = "https://github.com/$env:GH_REPO/releases/download/$tag/$env:ASSET_NAME"
+          $latestUrl = "https://github.com/$env:GH_REPO/releases/latest/download/$env:ASSET_NAME"
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+
+          @"
+          ## CapCut $env:VERSION
+
+          Installer diunduh otomatis dengan ``winget download --id ByteDance.CapCut -e`` pada runner Windows GitHub Actions.
+
+          - **Direct download (versi ini):** $directUrl
+          - **Direct download (selalu terbaru):** $latestUrl
+          - **SHA256:** ``$env:SHA256``
+          - **Sumber paket:** Microsoft Windows Package Manager (winget), paket ``ByteDance.CapCut``.
+          "@
+
+          $notes = ($notes -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`n"
+          $notes | Set-Content -Path $notesPath -Encoding utf8
+          $assets = @($assetPath, $checksumsPath, $metadataPath)
+
+          & gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            & gh release upload $tag $assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Gagal mengunggah aset release" }
+            & gh release edit $tag --title "CapCut $env:VERSION" --notes-file $notesPath --latest
+          } else {
+            & gh release create $tag $assets --title "CapCut $env:VERSION" --notes-file $notesPath --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Gagal membuat atau memperbarui release" }
+
+          @"
+          ## CapCut $env:VERSION berhasil dirilis
+
+          - [Direct download versi ini]($directUrl)
+          - [Direct download selalu terbaru]($latestUrl)
+          - SHA256: ``$env:SHA256``
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
