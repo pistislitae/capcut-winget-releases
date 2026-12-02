@@ -102,7 +102,7 @@ jobs:
           $latestUrl = "https://github.com/$env:GH_REPO/releases/latest/download/$env:ASSET_NAME"
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
 
-          @"
+          $notes = @"
           ## CapCut $env:VERSION
 
           Installer diunduh otomatis dengan ``winget download --id ByteDance.CapCut -e`` pada runner Windows GitHub Actions.
